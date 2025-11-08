@@ -1,0 +1,107 @@
+networks:
+  bookstore_network_prod:
+    name: bookstore_network_prod
+    driver: bridge
+
+services:
+  # PostgreSQL Database for Production
+  pgdb:
+    image: postgres:16-alpine
+    container_name: pgdb_prod
+    restart: always
+    environment:
+      POSTGRES_DB: ${DB_NAME:-bookstoredjuv}
+      POSTGRES_USER: ${DB_USER:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8"
+    volumes:
+      - postgres_data_prod:/var/lib/postgresql/data
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    networks:
+      - bookstore_network_prod
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-bookstoredb}"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+
+  # Django Web Application for Production
+  djangoweb:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+    container_name: djangoweb_prod
+    restart: always
+    expose:
+      - "8000"
+    environment:
+      # Django Settings for Production
+      SECRET_KEY: "${SECRET_KEY}"
+      DEBUG: "False"
+      ALLOWED_HOSTS: ${ALLOWED_HOSTS:-localhost}
+      
+      # Database Configuration
+      DB_ENGINE: django.db.backends.postgresql
+      DB_NAME: ${DB_NAME:-bookstoredb}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD}
+      DB_HOST: pgdb
+      DB_PORT: 5432
+      
+      # Static and Media files
+      STATIC_URL: /static/
+      MEDIA_URL: /media/
+      STATIC_ROOT: /app/staticfiles
+      MEDIA_ROOT: /app/media
+    volumes:
+      - static_volume:/app/staticfiles
+      - media_volume:/app/media
+      - /etc/timezone:/etc/timezone:ro
+      - /etc/localtime:/etc/localtime:ro
+    depends_on:
+      pgdb:
+        condition: service_healthy
+    networks:
+      - bookstore_network_prod
+    command: >
+      sh -c "
+        echo 'Production startup...' &&
+        python manage.py migrate &&
+        python manage.py collectstatic --noinput &&
+        gunicorn bookstore_project.wsgi:application --bind 0.0.0.0:8000 --workers 3 --timeout 120
+      "
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/admin/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # Nginx Reverse Proxy
+  nginx:
+    image: nginx:alpine
+    container_name: nginx_prod
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./docker/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./docker/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - static_volume:/app/staticfiles:ro
+      - media_volume:/app/media:ro
+      # SSL certificates (if using HTTPS)
+      # - ./docker/nginx/ssl:/etc/nginx/ssl:ro
+    depends_on:
+      djangoweb:
+        condition: service_healthy
+    networks:
+      - bookstore_network_prod
+
+volumes:
+  postgres_data_prod:
+    driver: local
+  static_volume:
+    driver: local
+  media_volume:
+    driver: local
